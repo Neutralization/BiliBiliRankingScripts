@@ -2,6 +2,7 @@ import argparse
 import json
 import re
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from math import floor, log10
 from pathlib import Path
 from unicodedata import combining, normalize
@@ -74,6 +75,8 @@ PAGE_WIDTH = 1920
 PAGE_HEIGHT = 1080
 REQUEST_TIMEOUT = 20
 COVER_LOST = "./footage/public/cover_lost.png"
+RENDER_WORKERS = 8
+DOWNLOAD_WORKERS = 16
 
 
 def file_url(path):
@@ -385,14 +388,31 @@ def create_browser():
     browser_options.add_argument("--window-size=4096,500")
     browser_options.add_argument("--window-position=-2400,-2400")
     browser = Edge(options=browser_options)
-    browser.execute_cdp_cmd(
-        "Emulation.setDefaultBackgroundColorOverride",
-        {"color": {"r": 0, "g": 0, "b": 0, "a": 0}},
-    )
+    try:
+        browser.execute_cdp_cmd(
+            "Emulation.setDefaultBackgroundColorOverride",
+            {"color": {"r": 0, "g": 0, "b": 0, "a": 0}},
+        )
+        browser.set_window_size(PAGE_WIDTH + 120, PAGE_HEIGHT + 120)
+        browser.execute_cdp_cmd(
+            "Emulation.setDeviceMetricsOverride",
+            {
+                "width": PAGE_WIDTH,
+                "height": PAGE_HEIGHT,
+                "deviceScaleFactor": 1,
+                "mobile": False,
+            },
+        )
+    except Exception:
+        browser.quit()
+        raise
     return browser
 
 
 def render_png(browser, template, payload, output_path):
+    if isinstance(browser, RenderCollector):
+        browser.tasks.append((template, payload, output_path))
+        return
     data = {
         "template": template,
         "width": PAGE_WIDTH,
@@ -400,16 +420,8 @@ def render_png(browser, template, payload, output_path):
         **payload,
     }
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    browser.set_window_size(PAGE_WIDTH + 120, PAGE_HEIGHT + 120)
-    browser.execute_cdp_cmd(
-        "Emulation.setDeviceMetricsOverride",
-        {
-            "width": PAGE_WIDTH,
-            "height": PAGE_HEIGHT,
-            "deviceScaleFactor": 1,
-            "mobile": False,
-        },
-    )
+    # Keep a fresh document per image to preserve the original rasterization.
+    # Browser processes and viewport configuration are reused within each group.
     browser.get(RENDER_TEMPLATE)
     result = browser.execute_async_script(
         """
@@ -455,11 +467,14 @@ def resource_ext(link):
     return suffix[1:] if suffix else "jpg"
 
 
+def resource_path(bid, link, name):
+    return Path(f"./footage/covers/{bid}_{name}.{resource_ext(link)}")
+
+
 def fetch_resource(bid, link, name):
     if not link:
         return COVER_LOST
-    ext = resource_ext(link)
-    output_path = Path(f"./footage/covers/{bid}_{name}.{ext}")
+    output_path = resource_path(bid, link, name)
     if not output_path.exists():
         try:
             resp = requests.get(
@@ -475,6 +490,109 @@ def fetch_resource(bid, link, name):
         with output_path.open("wb") as f:
             f.write(resp.content)
     return str(output_path).replace("\\", "/")
+
+
+class RenderCollector:
+    """Collect render jobs and resource destinations without downloading images."""
+
+    def __init__(self):
+        self.tasks = []
+        self.resources = {}  # destination path -> (source URL, token)
+
+    def resource_url(self, bid, link, name):
+        if not link:
+            return file_url(COVER_LOST)
+        path = resource_path(bid, link, name)
+        if path not in self.resources:
+            self.resources[path] = (link, f"__render_resource_{len(self.resources)}__")
+        return self.resources[path][1]
+
+
+def resource_url(browser, bid, link, name):
+    if isinstance(browser, RenderCollector):
+        return browser.resource_url(bid, link, name)
+    return file_url(fetch_resource(bid, link, name))
+
+
+def _download_resources(resources, workers):
+    """Return token -> file URL; each destination is handled by one worker."""
+    if not resources:
+        return {}
+    if workers < 1:
+        raise ValueError("download_workers must be positive")
+    groups = [[] for _ in range(min(workers, len(resources)))]
+    for index, resource in enumerate(resources.items()):
+        groups[index % len(groups)].append(resource)
+
+    def download_group(group):
+        resolved = {}
+        with requests.Session() as session:
+            for path, (link, token) in group:
+                if path.exists():
+                    resolved[token] = file_url(path)
+                    continue
+                try:
+                    response = session.get(
+                        link, headers={"User-Agent": UA}, timeout=REQUEST_TIMEOUT
+                    )
+                    response.raise_for_status()
+                except requests.RequestException as error:
+                    print(f"Failed to download resource {link}: {error}; using {COVER_LOST}")
+                    resolved[token] = file_url(COVER_LOST)
+                    continue
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("wb") as output:
+                    output.write(response.content)
+                resolved[token] = file_url(path)
+        return resolved
+
+    with ThreadPoolExecutor(max_workers=len(groups)) as executor:
+        results = list(executor.map(download_group, groups))
+    return {token: url for group in results for token, url in group.items()}
+
+
+def _resolve_payload(value, resources):
+    if isinstance(value, dict):
+        return {key: _resolve_payload(item, resources) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_resolve_payload(item, resources) for item in value]
+    if isinstance(value, str):
+        return resources.get(value, value)
+    return value
+
+
+def collect_render_tasks(ctx):
+    collector = RenderCollector()
+    render_all(ctx, collector)
+    return collector
+
+
+def execute_render_tasks(tasks, browser_workers=None):
+    """Render (template, payload, output_path) jobs with one browser per worker."""
+    if browser_workers is None:
+        browser_workers = RENDER_WORKERS
+    if browser_workers < 1:
+        raise ValueError("browser_workers must be positive")
+    if not tasks:
+        return
+    groups = [[] for _ in range(min(browser_workers, len(tasks)))]
+    output_groups = {}
+    for index, task in enumerate(tasks):
+        # If two jobs target one file, preserve their original write order.
+        destination = str(Path(task[2]).resolve())
+        group_index = output_groups.setdefault(destination, index % len(groups))
+        groups[group_index].append(task)
+
+    def render_group(group):
+        browser = create_browser()
+        try:
+            for template, payload, output_path in group:
+                render_png(browser, template, payload, output_path)
+        finally:
+            browser.quit()
+
+    with ThreadPoolExecutor(max_workers=len(groups)) as executor:
+        list(executor.map(render_group, (group for group in groups if group)))
 
 
 def get_pickup_info(aid):
@@ -565,7 +683,7 @@ def render_rank_card(ctx, browser, args):
 
     cover_file = ""
     if not rtype:
-        cover_file = file_url(fetch_resource(bid, item["cover"], "cover"))
+        cover_file = resource_url(browser, bid, item["cover"], "cover")
 
     author_name = author if rtype else "投稿"
     card = {
@@ -687,7 +805,7 @@ def render_sub_rank(ctx, browser, rtype):
                 "bv": item["bv"],
                 "click": item["clicks"],
                 "comment": item["comments"],
-                "cover": file_url(fetch_resource(item["bv"], item["pic"], "pic")),
+                "cover": resource_url(browser, item["bv"], item["pic"], "pic"),
                 "cdate": item["cdate"],
                 "lastRank": "" if item["last"] == "0" else f"上周：{item['last']}",
                 "score": item["score"],
@@ -871,13 +989,21 @@ def render_all(ctx, browser):
         render_sub_rank(ctx, browser, i + 1)
 
 
-def run_generate(week):
+def run_generate(week, *, browser_workers=None, download_workers=None):
     ctx = build_context(week)
-    browser = create_browser()
-    try:
-        render_all(ctx, browser)
-    finally:
-        browser.quit()
+    if browser_workers is None:
+        browser_workers = RENDER_WORKERS
+    if download_workers is None:
+        download_workers = DOWNLOAD_WORKERS
+    if browser_workers < 1 or download_workers < 1:
+        raise ValueError("worker counts must be positive")
+    collector = collect_render_tasks(ctx)
+    resources = _download_resources(collector.resources, download_workers)
+    tasks = [
+        (template, _resolve_payload(payload, resources), output_path)
+        for template, payload, output_path in collector.tasks
+    ]
+    execute_render_tasks(tasks, browser_workers)
 
 
 def parse_args():
